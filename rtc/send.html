@@ -117,159 +117,273 @@
       msg = el("msg");
     
 // Only authenticated SDP travels through the rendezvous server. No TURN servers.
-const [room,transferKey] = location.hash.slice(1).split(".");
-history.replaceState(null,"",location.pathname);
-const desktop = location.hostname==="127.0.0.1";
-const notify = status => {
- if(desktop) window.chrome.webview.postMessage(status);
- else {
-   const label=document.getElementById("msg")||document.getElementById("state");
-   if(label && !document.hidden) label.textContent=status;
- }
+const [room, transferKey] = location.hash.slice(1).split(".");
+history.replaceState(null, "", location.pathname);
+const desktop = location.hostname === "127.0.0.1";
+const notify = (status) => {
+  if (desktop) window.chrome.webview.postMessage(status);
+  else {
+    const label =
+      document.getElementById("msg") || document.getElementById("state");
+    if (label && !document.hidden) label.textContent = status;
+  }
 };
-const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
-const bytes=s=>new TextEncoder().encode(s);
-async function signalKey(){
- if(!/^[\w-]{24}$/.test(room))throw Error("Invalid room");
- const raw=Uint8Array.from(atob(transferKey),ch=>ch.charCodeAt(0));
- if(raw.length!==64)throw Error("Invalid key");
- const base=await crypto.subtle.importKey("raw",raw,"HKDF",false,["deriveKey"]);
- raw.fill(0);
- return crypto.subtle.deriveKey({name:"HKDF",hash:"SHA-256",salt:bytes(room),info:bytes("SnapPaste signaling v1")},base,{name:"AES-GCM",length:256},false,["encrypt","decrypt"]);
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const bytes = (s) => new TextEncoder().encode(s);
+async function signalKey() {
+  if (!/^[\w-]{24}$/.test(room)) throw Error("Invalid room");
+  const raw = Uint8Array.from(atob(transferKey), (ch) => ch.charCodeAt(0));
+  if (raw.length !== 64) throw Error("Invalid key");
+  const base = await crypto.subtle.importKey("raw", raw, "HKDF", false, [
+    "deriveKey",
+  ]);
+  raw.fill(0);
+  return crypto.subtle.deriveKey(
+    {
+      name: "HKDF",
+      hash: "SHA-256",
+      salt: bytes(room),
+      info: bytes("SnapPaste signaling v1"),
+    },
+    base,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"],
+  );
 }
-const sessionAbort=new AbortController();
-async function signal(key,role,description){
- const url="https://ppng.io/sp-rtc1-"+room+"-"+role;
- const additionalData=bytes(role);
- const opt={cache:"no-store",redirect:"error",credentials:"omit",referrerPolicy:"no-referrer",signal:sessionAbort.signal};
- if(description){
-   if(role!==description.type || !description.sdp || description.sdp.length>48000)throw Error("SDP");
-   const iv=crypto.getRandomValues(new Uint8Array(12));
-   const cipher=await crypto.subtle.encrypt({name:"AES-GCM",iv,additionalData},key,bytes(description.sdp));
-   opt.method="POST";opt.body=new Blob([iv,cipher]);
- }
- const response=await fetch(url,opt);
- if(!response.ok)throw Error("Signaling");
- const reader=response.body.getReader(),buf=new Uint8Array(65536);let n=0;
- while(true){
-  const r=await reader.read();if(r.done)break;
-  if(n+r.value.byteLength>buf.length){await reader.cancel();throw Error("size")}
-  buf.set(r.value,n);n+=r.value.byteLength;
- }
- if(description)return;
- const plain=await crypto.subtle.decrypt({name:"AES-GCM",iv:buf.slice(0,12),additionalData},key,buf.slice(12,n));
- return {type:role,sdp:new TextDecoder().decode(plain)};
+const sessionAbort = new AbortController();
+async function signal(key, role, description) {
+  const url = "https://ppng.io/sp-rtc1-" + room + "-" + role;
+  const additionalData = bytes(role);
+  const opt = {
+    cache: "no-store",
+    redirect: "error",
+    credentials: "omit",
+    referrerPolicy: "no-referrer",
+    signal: sessionAbort.signal,
+  };
+  if (description) {
+    if (
+      role !== description.type ||
+      !description.sdp ||
+      description.sdp.length > 48000
+    )
+      throw Error("SDP");
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const cipher = await crypto.subtle.encrypt(
+      { name: "AES-GCM", iv, additionalData },
+      key,
+      bytes(description.sdp),
+    );
+    opt.method = "POST";
+    opt.body = new Blob([iv, cipher]);
+  }
+  const response = await fetch(url, opt);
+  if (!response.ok) throw Error("Signaling");
+  const reader = response.body.getReader(),
+    buf = new Uint8Array(65536);
+  let n = 0;
+  while (true) {
+    const r = await reader.read();
+    if (r.done) break;
+    if (n + r.value.byteLength > buf.length) {
+      await reader.cancel();
+      throw Error("size");
+    }
+    buf.set(r.value, n);
+    n += r.value.byteLength;
+  }
+  if (description) return;
+  const plain = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: buf.slice(0, 12), additionalData },
+    key,
+    buf.slice(12, n),
+  );
+  return { type: role, sdp: new TextDecoder().decode(plain) };
 }
-async function localDescription(pc,desc){
- const gathered=new Promise(resolve=>{
-  pc.onicecandidate=e=>{if(!e.candidate||e.candidate.type==="srflx")resolve()};
- });
- await pc.setLocalDescription(desc);
- await Promise.race([gathered,sleep(desktop?1500:950)]);
- pc.onicecandidate=null;
- const local=pc.localDescription;
- if(!local.sdp.includes("a=candidate:"))throw Error("No ICE candidates");
- return local;
+async function localDescription(pc, desc) {
+  const gathered = new Promise((resolve) => {
+    pc.onicecandidate = (e) => {
+      if (!e.candidate || e.candidate.type === "srflx") resolve();
+    };
+  });
+  await pc.setLocalDescription(desc);
+  await Promise.race([gathered, sleep(desktop ? 1500 : 950)]);
+  pc.onicecandidate = null;
+  const local = pc.localDescription;
+  if (!local.sdp.includes("a=candidate:")) throw Error("No ICE candidates");
+  return local;
 }
 let peer;
-async function connect(){
- if(typeof RTCPeerConnection==="undefined")throw Error("WebRTC unavailable");
- const key=await signalKey();
- const pc=peer=new RTCPeerConnection({iceServers:[{urls:["stun:global.stun.twilio.com:3478","stun:stun.l.google.com:19302"]}],iceCandidatePoolSize:1});
- const pipe=new Promise((resolve,reject)=>{
-   function attach(ch){
-     const replies=[],waiting=[];let size=0,expected=0,data;
-     ch.binaryType="arraybuffer";
-     function close(){
-       while(waiting.length)waiting.shift().reject(Error("closed"));
-       reject(Error("closed"));
-     }
-     ch.onclose=close;
-     ch.onerror=close;
-     ch.onmessage=e=>{
-       if(typeof e.data==="string"){
-         const length=Number(e.data);
-         if(expected || !Number.isInteger(length)||length<0||length>8400000){ch.close();return}
-         expected=length;size=0;data=new Uint8Array(length);
-       }else{
-         if(!expected||e.data.byteLength>expected-size){ch.close();return}
-         data.set(new Uint8Array(e.data),size);size+=e.data.byteLength;
-       }
-       if(size===expected){
-         expected=0;
-         if(waiting.length)waiting.shift().resolve(data);
-         else if(replies.length<2)replies.push(data);
-         else ch.close();
-         data=null;
-       }
-     };
-     ch.onopen=()=>resolve({
-       async send(value){
-         const raw=value instanceof Blob?new Uint8Array(await value.arrayBuffer()):value;
-         ch.send(String(raw.length));
-         for(let i=0;i<raw.length;i+=16384){
-           while(ch.bufferedAmount>524288){
-            if(ch.readyState!=="open")throw Error("closed");
-            await sleep(12);
-           }
-           ch.send(raw.subarray(i,i+16384));
-         }
-       },
-       next(){
-         if(replies.length)return Promise.resolve(replies.shift());
-         if(ch.readyState!=="open")return Promise.reject(Error("closed"));
-         return new Promise((resolve,reject)=>waiting.push({resolve,reject}));
-       }
-     });
-     if(ch.readyState==="open")ch.onopen();
-   }
-   if(desktopattach(pc.createDataChannel("snap-v1",{ordered:true}));
-   else pc.ondatachannel=e=>attach(e.channel);
- });
- pipe.catch(()=>{});
- if(desktop){
-   const offer=await localDescription(pc,await pc.createOffer());
-   notify(offer.sdp.includes(" typ srflx ")?"ready":"ready-local");
-   const sent=signal(key,"offer",offer);
-   const answer=await Promise.race([signal(key,"answer"),sent.then(()=>new Promise(()=>{}))]);
-   await pc.setRemoteDescription(answer);
- }else{
-   const offer=await signal(key,"offer");
-   await pc.setRemoteDescription(offer);
-   const answer=await localDescription(pc,await pc.createAnswer());
-   await Promise.race([signal(key,"answer",answer),pipe]);
- }
- const connected=await pipe;
- if(desktop)notify("connected");
- return connected;
+async function connect() {
+  if (typeof RTCPeerConnection === "undefined")
+    throw Error("WebRTC unavailable");
+  const key = await signalKey();
+  const pc = (peer = new RTCPeerConnection({
+    iceServers: [
+      {
+        urls: [
+          "stun:global.stun.twilio.com:3478",
+          "stun:stun.l.google.com:19302",
+        ],
+      },
+    ],
+    iceCandidatePoolSize: 1,
+  }));
+  const pipe = new Promise((resolve, reject) => {
+    function attach(ch) {
+      const replies = [],
+        waiting = [];
+      let size = 0,
+        expected = 0,
+        data;
+      ch.binaryType = "arraybuffer";
+      function close() {
+        while (waiting.length) waiting.shift().reject(Error("closed"));
+        reject(Error("closed"));
+      }
+      ch.onclose = close;
+      ch.onerror = close;
+      ch.onmessage = (e) => {
+        if (typeof e.data === "string") {
+          const length = Number(e.data);
+          if (
+            expected ||
+            !Number.isInteger(length) ||
+            length < 0 ||
+            length > 8400000
+          ) {
+            ch.close();
+            return;
+          }
+          expected = length;
+          size = 0;
+          data = new Uint8Array(length);
+        } else {
+          if (!expected || e.data.byteLength > expected - size) {
+            ch.close();
+            return;
+          }
+          data.set(new Uint8Array(e.data), size);
+          size += e.data.byteLength;
+        }
+        if (size === expected) {
+          expected = 0;
+          if (waiting.length) waiting.shift().resolve(data);
+          else if (replies.length < 2) replies.push(data);
+          else ch.close();
+          data = null;
+        }
+      };
+      ch.onopen = () =>
+        resolve({
+          async send(value) {
+            const raw =
+              value instanceof Blob
+                ? new Uint8Array(await value.arrayBuffer())
+                : value;
+            ch.send(String(raw.length));
+            for (let i = 0; i < raw.length; i += 16384) {
+              while (ch.bufferedAmount > 524288) {
+                if (ch.readyState !== "open") throw Error("closed");
+                await sleep(12);
+              }
+              ch.send(raw.subarray(i, i + 16384));
+            }
+          },
+          next() {
+            if (replies.length) return Promise.resolve(replies.shift());
+            if (ch.readyState !== "open")
+              return Promise.reject(Error("closed"));
+            return new Promise((resolve, reject) =>
+              waiting.push({ resolve, reject }),
+            );
+          },
+        });
+      if (ch.readyState === "open") ch.onopen();
+    }
+    if (desktop) attach(pc.createDataChannel("snap-v1", { ordered: true }));
+    else pc.ondatachannel = (e) => attach(e.channel);
+  });
+  pipe.catch(() => {});
+  if (desktop) {
+    const offer = await localDescription(pc, await pc.createOffer());
+    notify(offer.sdp.includes(" typ srflx ") ? "ready" : "ready-local");
+    const sent = signal(key, "offer", offer);
+    const answer = await Promise.race([
+      signal(key, "answer"),
+      sent.then(() => new Promise(() => {})),
+    ]);
+    await pc.setRemoteDescription(answer);
+  } else {
+    const offer = await signal(key, "offer");
+    await pc.setRemoteDescription(offer);
+    const answer = await localDescription(pc, await pc.createAnswer());
+    await Promise.race([signal(key, "answer", answer), pipe]);
+  }
+  const connected = await pipe;
+  if (desktop) notify("connected");
+  return connected;
 }
-function stopPeer(){sessionAbort.abort();if(peer)peer.close()}
-addEventListener("pagehide",stopPeer);
-const rtc=connect();
-const linkTimeout=setTimeout(()=>{stopPeer();notify(desktop?"offline":"直连未成功，请重新扫码或改用局域网")},desktop?60000:9800);
-rtc.then(()=>clearTimeout(linkTimeout),()=>{clearTimeout(linkTimeout);stopPeer();notify(desktop?"offline":"直连失败，请检查网络")});
-async function request(body){
- let timer;
- const timeout=new Promise((_,reject)=>{timer=setTimeout(()=>{stopPeer();reject(Error("timeout"))},9800)});
- try{
-   return await Promise.race([timeout,(async()=>{
-     const channel=await rtc;
-     await channel.send(body);
-     return new Response(await channel.next());
-   })()]);
- }finally{clearTimeout(timer)}
+function stopPeer() {
+  sessionAbort.abort();
+  if (peer) peer.close();
 }
-async function servePC(){
- const channel=await rtc;
- for(let i=0;i<2;i++){
-   const data=await channel.next();
-   const response=await fetch(location.pathname,{method:"POST",body:data,cache:"no-store",credentials:"omit",redirect:"error"});
-   if(!response.ok)throw Error("delivery");
-   await channel.send(new Uint8Array(await response.arrayBuffer()));
-   if(data.length!==32)break;
- }
+addEventListener("pagehide", stopPeer);
+const rtc = connect();
+const linkTimeout = setTimeout(
+  () => {
+    stopPeer();
+    notify(desktop ? "offline" : "直连未成功，请重新扫码或改用局域网");
+  },
+  desktop ? 60000 : 9800,
+);
+rtc.then(
+  () => clearTimeout(linkTimeout),
+  () => {
+    clearTimeout(linkTimeout);
+    stopPeer();
+    notify(desktop ? "offline" : "直连失败，请检查网络");
+  },
+);
+async function request(body) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      stopPeer();
+      reject(Error("timeout"));
+    }, 9800);
+  });
+  try {
+    return await Promise.race([
+      timeout,
+      (async () => {
+        const channel = await rtc;
+        await channel.send(body);
+        return new Response(await channel.next());
+      })(),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
-if(desktop)servePC().catch(()=>notify("offline"));
+async function servePC() {
+  const channel = await rtc;
+  for (let i = 0; i < 2; i++) {
+    const data = await channel.next();
+    const response = await fetch(location.pathname, {
+      method: "POST",
+      body: data,
+      cache: "no-store",
+      credentials: "omit",
+      redirect: "error",
+    });
+    if (!response.ok) throw Error("delivery");
+    await channel.send(new Uint8Array(await response.arrayBuffer()));
+    if (data.length !== 32) break;
+  }
+}
+if (desktop) servePC().catch(() => notify("offline"));
 
     let data, ack, raw;
     try {
