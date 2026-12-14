@@ -1,0 +1,30 @@
+name: Windows build
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: .\build.ps1
+        shell: pwsh
+      - run: node tests/check.cjs
+      - run: python -m pip install -r tests/requirements.txt
+      - run: python tests/check.py
+      - run: |
+          $expected = (Get-Content SHA256SUMS).Split(' ')[0]
+          if ((Get-FileHash SnapPaste.exe).Hash -ne $expected) { throw 'Portable binary checksum mismatch' }
+        shell: pwsh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SnapPaste-Windows
+          path: dist/

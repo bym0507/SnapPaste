@@ -1,0 +1,12 @@
+/work/
+/dist/
+node_modules/
+__pycache__/
+*.exe
+*.dll
+*.user
+*.pdb
+.vs/
+.vscode/
+.env*
+!/SnapPaste.exe
