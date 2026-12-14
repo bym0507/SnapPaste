@@ -151,6 +151,27 @@ async function signalKey() {
     ["encrypt", "decrypt"],
   );
 }
+let phase = "key",
+  problem = "";
+function failureText() {
+  return (
+    problem ||
+    {
+      key: "请在电脑刷新二维码，用系统相机重新扫码",
+      browser: "浏览器无法启动直连，请用 Safari 或 Chrome",
+      offer: "未收到电脑配对信息，请刷新二维码或更换网络",
+      verify: "配对校验失败，请重新扫码",
+      sdp: "浏览器无法处理连接信息，请更新浏览器",
+      gather: "手机未获取到连接地址，请换网络",
+      answer: "配对回复未送达，请换网络",
+      direct: "两端无法直连，请连接同一 Wi-Fi 并选局域网",
+      transfer: "直连已建立，接收超时或中断",
+      decode: "数据校验失败，请在电脑重新发送",
+      picture: "图片解码失败，请换一张图片",
+    }[phase] ||
+    "请重新扫码"
+  );
+}
 const sessionAbort = new AbortController();
 async function signal(key, role, description) {
   const url = "https://ppng.io/sp-rtc1-" + room + "-" + role;
@@ -180,6 +201,8 @@ async function signal(key, role, description) {
   }
   const response = await fetch(url, opt);
   if (!response.ok) throw Error("Signaling");
+  if (description) return;
+  phase = "verify";
   const reader = response.body.getReader(),
     buf = new Uint8Array(65536);
   let n = 0;
@@ -193,7 +216,6 @@ async function signal(key, role, description) {
     buf.set(r.value, n);
     n += r.value.byteLength;
   }
-  if (description) return;
   const plain = await crypto.subtle.decrypt(
     { name: "AES-GCM", iv: buf.slice(0, 12), additionalData },
     key,
@@ -202,23 +224,46 @@ async function signal(key, role, description) {
   return { type: role, sdp: new TextDecoder().decode(plain) };
 }
 async function localDescription(pc, desc) {
+  const candidates = new Set();
   const gathered = new Promise((resolve) => {
-    pc.onicecandidate = (e) => {
-      if (!e.candidate || e.candidate.type === "srflx") resolve();
+    pc.onicecandidate = ({ candidate: c }) => {
+      if (!c || !c.candidate) {
+        resolve();
+        return;
+      }
+      if (c.sdpMLineIndex === 0 || c.sdpMLineIndex == null)
+        candidates.add(c.candidate);
+      if (c.type === "srflx" || c.candidate.includes(" typ srflx ")) resolve();
+    };
+    pc.onicegatheringstatechange = () => {
+      if (pc.iceGatheringState === "complete") resolve();
     };
   });
   await pc.setLocalDescription(desc);
-  await Promise.race([gathered, sleep(desktop ? 1500 : 950)]);
-  pc.onicecandidate = null;
-  const local = pc.localDescription;
+  await Promise.race([gathered, sleep(desktop ? 1500 : 2600)]);
+  pc.onicecandidate = pc.onicegatheringstatechange = null;
+  const local = pc.localDescription.toJSON
+    ? pc.localDescription.toJSON()
+    : { type: desc.type, sdp: pc.localDescription.sdp };
+  // One data m-line. Include candidates emitted before the SDP snapshot caught up.
+  for (const c of candidates) {
+    if (!local.sdp.includes("a=" + c)) {
+      local.sdp =
+        local.sdp.replace(/a=end-of-candidates\r?\n/g, "").trimEnd() +
+        "\r\na=" +
+        c +
+        "\r\n";
+    }
+  }
   if (!local.sdp.includes("a=candidate:")) throw Error("No ICE candidates");
   return local;
 }
 let peer;
 async function connect() {
+  const key = await signalKey();
+  phase = "browser";
   if (typeof RTCPeerConnection === "undefined")
     throw Error("WebRTC unavailable");
-  const key = await signalKey();
   const pc = (peer = new RTCPeerConnection({
     iceServers: [
       {
@@ -284,7 +329,8 @@ async function connect() {
                 : value;
             ch.send(String(raw.length));
             for (let i = 0; i < raw.length; i += 16384) {
-              while (ch.bufferedAmount > 524288) {
+              // Only one bounded packet per transfer. Hidden WebViews throttle timers.
+              while (!desktop && ch.bufferedAmount > 524288) {
                 if (ch.readyState !== "open") throw Error("closed");
                 await sleep(12);
               }
@@ -315,13 +361,24 @@ async function connect() {
       sent.then(() => new Promise(() => {})),
     ]);
     await pc.setRemoteDescription(answer);
+    clearTimeout(linkTimeout);
+    linkTimeout = setTimeout(() => {
+      stopPeer();
+      notify("offline");
+    }, 9000);
   } else {
+    phase = "offer";
     const offer = await signal(key, "offer");
+    phase = "sdp";
     await pc.setRemoteDescription(offer);
+    phase = "gather";
     const answer = await localDescription(pc, await pc.createAnswer());
+    phase = "answer";
     await Promise.race([signal(key, "answer", answer), pipe]);
   }
+  phase = "direct";
   const connected = await pipe;
+  phase = "transfer";
   if (desktop) notify("connected");
   return connected;
 }
@@ -331,10 +388,10 @@ function stopPeer() {
 }
 addEventListener("pagehide", stopPeer);
 const rtc = connect();
-const linkTimeout = setTimeout(
+let linkTimeout = setTimeout(
   () => {
     stopPeer();
-    notify(desktop ? "offline" : "直连未成功，请重新扫码或改用局域网");
+    notify(desktop ? "offline" : (problem = failureText()));
   },
   desktop ? 60000 : 9800,
 );
@@ -343,7 +400,7 @@ rtc.then(
   () => {
     clearTimeout(linkTimeout);
     stopPeer();
-    notify(desktop ? "offline" : "直连失败，请检查网络");
+    notify(desktop ? "offline" : (problem = failureText()));
   },
 );
 async function request(body) {
@@ -537,7 +594,7 @@ if (desktop) servePC().catch(() => notify("offline"));
           window.close();
         } catch {}
       } catch (e) {
-        msg.textContent = "请检查电脑剪贴板";
+        msg.textContent = failureText();
         retry.hidden = false;
       } finally {
         clearTimeout(t);
