@@ -119,35 +119,65 @@
 const [channel, transferKey] = location.hash.slice(1).split(".");
 history.replaceState(null, "", location.pathname);
 const relayRoot = "https://ppng.io/snappaste-v1-";
-async function exchange(kind, body, timeout=18000, signal=null){
- if(!/^[A-Za-z0-9_-]{24}$/.test(channel))throw Error("session");
- const controller=new AbortController();
- const timer=setTimeout(()=>controller.abort(),timeout);
- if(signal)signal.addEventListener("abort",()=>controller.abort(),{once:true});
- try{
-  const r=await fetch(relayRoot+channel+"-"+kind,{
-    method:body?"POST":"GET",body:body||undefined,cache:"no-store",credentials:"omit",
-    referrerPolicy:"no-referrer",redirect:"error",signal:controller.signal
-  });
-  if(!r.ok)throw Error("relay");
-  const cap=body?16384:kind==="ack"?128:8388736;
-  const stream=r.body.getReader(),parts=[];let size=0;
-  for(;;){
-    const {value,done}=await stream.read();if(done)break;
-    size+=value.length;
-    if(size>cap){controller.abort();throw Error("length")}
-    parts.push(value);
+async function exchange(kind, body, timeout = 55000, signal = null) {
+  if (!/^[A-Za-z0-9_-]{24}$/.test(channel)) throw Error("session");
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeout);
+  if (signal)
+    signal.addEventListener("abort", () => controller.abort(), { once: true });
+  try {
+    const r = await fetch(relayRoot + channel + "-" + kind, {
+      method: body ? "POST" : "GET",
+      body: body || undefined,
+      cache: "no-store",
+      credentials: "omit",
+      referrerPolicy: "no-referrer",
+      redirect: "error",
+      signal: controller.signal,
+    });
+    if (!r.ok) throw Error("relay");
+    const cap = body ? 16384 : kind === "ack" ? 128 : 8388736;
+    const stream = r.body.getReader(),
+      parts = [];
+    let size = 0;
+    const total = Number(r.headers.get("Content-Length"));
+    let percent = -1;
+    for (;;) {
+      const { value, done } = await stream.read();
+      if (done) break;
+      size += value.length;
+      if (size > cap) {
+        controller.abort();
+        throw Error("length");
+      }
+      if (!body && kind === "data" && total > 65536) {
+        const current = Math.min(100, Math.floor((100 * size) / total));
+        if (current !== percent) {
+          percent = current;
+          document.getElementById("state").textContent =
+            "正在接收 · " + percent + "%";
+        }
+      }
+      parts.push(value);
+    }
+    return new Response(new Blob(parts));
+  } finally {
+    clearTimeout(timer);
   }
-  return new Response(new Blob(parts));
- }finally{clearTimeout(timer)}
 }
-async function receiveFromPC(proof){
- const [,data]=await Promise.all([exchange("proof",proof),exchange("data",null)]);
- return data;
+async function receiveFromPC(proof) {
+  const [, data] = await Promise.all([
+    exchange("proof", proof),
+    exchange("data", null),
+  ]);
+  return data;
 }
-async function sendToPC(packet,signal){
- const [,ack]=await Promise.all([exchange("data",packet,18000,signal),exchange("ack",null,18000,signal)]);
- return ack;
+async function sendToPC(packet, signal) {
+  const [, ack] = await Promise.all([
+    exchange("data", packet, 55000, signal),
+    exchange("ack", null, 55000, signal),
+  ]);
+  return ack;
 }
 
     const byId = (id) => document.getElementById(id),
