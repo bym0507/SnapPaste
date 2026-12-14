@@ -1,0 +1,263 @@
+<!doctype html>
+<html lang="zh">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1"
+  /><title>随手拍 · 接收</title>
+  <style>
+    body {
+      margin: 0;
+      background: #f6f9f8;
+      color: #143936;
+      font: 18px system-ui;
+      display: grid;
+      place-items: center;
+      min-height: 92vh;
+      min-height: 92svh;
+    }
+    main {
+      width: min(82vw, 340px);
+      text-align: center;
+    }
+    h1 {
+      font-size: 29px;
+      margin: 16px 0;
+    }
+    p {
+      line-height: 1.55;
+      color: #42615f;
+    }
+    button,
+    #save {
+      box-sizing: border-box;
+      display: block;
+      text-decoration: none;
+      background: #006e5c;
+      color: white;
+      padding: 19px;
+      border: 0;
+      border-radius: 18px;
+      font: 600 22px system-ui;
+      width: 100%;
+    }
+    button:disabled {
+      opacity: 0.6;
+    }
+    textarea {
+      position: fixed;
+      top: 1px;
+      left: 1px;
+      opacity: 0.01;
+      font-size: 16px;
+      width: 2px;
+      height: 2px;
+    }
+    #preview {
+      margin: 0 auto 18px;
+      outline: none;
+      user-select: auto;
+      -webkit-user-select: auto;
+      -webkit-touch-callout: default;
+    }
+    #picture {
+      display: block;
+      max-width: 100%;
+      max-height: 45svh;
+      object-fit: contain;
+      margin: auto;
+      border-radius: 10px;
+      -webkit-touch-callout: default;
+    }
+    body.has-picture svg {
+      display: none;
+    }
+    body.has-picture main {
+      padding: 24px 0;
+    }
+    body.has-picture h1 {
+      font-size: 24px;
+      margin: 10px 0;
+    }
+    [hidden] {
+      display: none !important;
+    }
+  </style>
+  <main>
+    <svg
+      width="64"
+      height="64"
+      viewBox="0 0 48 48"
+      fill="none"
+      stroke="#087764"
+      stroke-linejoin="round"
+      stroke-linecap="round"
+      stroke-width="2.8"
+    >
+      <path
+        id="icon"
+        d="M24 5V30M13 19L24 30L35 19M6 30V39Q6 42 9 42H39Q42 42 42 39V30"
+      />
+    </svg>
+    <h1 id="title">来自电脑</h1>
+    <div id="preview" hidden><img id="picture" alt="" /></div>
+    <p id="state">正在接收…</p>
+    <button hidden id="accept">接收</button>
+    <a id="save" download="SnapPaste.png" hidden>下载原图</a>
+  </main>
+  <script>
+    /*BOX*/
+    const byId = (id) => document.getElementById(id),
+      button = byId("accept"),
+      state = byId("state"),
+      path = location.pathname;
+    let item,
+      receipt,
+      image,
+      expired = false;
+    function post(body) {
+      return fetch(path, {
+        method: "POST",
+        body,
+        cache: "no-store",
+        redirect: "error",
+        credentials: "omit",
+      });
+    }
+    function clear() {
+      expired = true;
+      button.hidden = true;
+      item = receipt = null;
+      clearTimeout(timer);
+    }
+    const timer = setTimeout(() => {
+      clear();
+      releasePreview();
+      state.textContent = "二维码已过期，请重新发送";
+    }, /*TTL*/ 0);
+    let imageUrl;
+    function releasePreview() {
+      if (imageUrl) {
+        URL.revokeObjectURL(imageUrl);
+        imageUrl = null;
+        byId("picture").removeAttribute("src");
+        byId("save").removeAttribute("href");
+        byId("save").hidden = true;
+        byId("preview").hidden = true;
+      }
+    }
+    addEventListener("pagehide", () => {
+      clear();
+      releasePreview();
+    });
+    async function prepare() {
+      try {
+        const key = Uint8Array.from(atob(location.hash.slice(1)), (c) =>
+          c.charCodeAt(0),
+        );
+        history.replaceState(null, "", path);
+        if (key.length !== 64) throw Error();
+        const response = await post(Box.proof(key));
+        if (!response.ok) throw Error();
+        const packet = new Uint8Array(await response.arrayBuffer());
+        const decoded = Box.open(key, packet);
+        key.fill(0);
+        if (expired) return;
+        image = decoded.plain[0] === 2;
+        receipt = decoded.receipt;
+        item = image
+          ? new Blob([decoded.plain.subarray(1)], { type: "image/png" })
+          : new TextDecoder().decode(decoded.plain.subarray(1));
+        decoded.plain.fill(0);
+        if (image) {
+          const picture = byId("picture");
+          imageUrl = URL.createObjectURL(item);
+          picture.src = imageUrl;
+          await picture.decode();
+          if (expired) return;
+          document.body.classList.add("has-picture");
+          byId("preview").hidden = false;
+          if (
+            !navigator.clipboard?.write ||
+            !window.ClipboardItem ||
+            (typeof ClipboardItem.supports === "function" &&
+              !ClipboardItem.supports("image/png"))
+          ) {
+            return manualImage();
+          }
+          button.textContent = "复制图片";
+        }
+        state.textContent = image
+          ? "点下方按钮复制原图"
+          : "文字 · 点接收写入剪贴板";
+        button.hidden = false;
+      } catch {
+        clear();
+        state.textContent = "连接已失效，请在电脑重新发送";
+      }
+    }
+    async function manualImage() {
+      const ack = receipt;
+      clear();
+      byId("title").textContent = "图片已接收";
+      state.textContent = "长按上方图片可复制或保存";
+      const save = byId("save");
+      save.href = imageUrl;
+      save.hidden = false;
+      try {
+        if (ack) await post(ack);
+      } catch {}
+    }
+    function copyText(value) {
+      const area = document.createElement("textarea");
+      area.value = value;
+      area.readOnly = true;
+      document.body.appendChild(area);
+      try {
+        area.focus();
+        area.select();
+        area.setSelectionRange(0, value.length);
+        return document.execCommand("copy");
+      } finally {
+        area.remove();
+      }
+    }
+    button.onclick = async () => {
+      if (expired || button.disabled || !item) return;
+      button.disabled = true;
+
+      try {
+        if (image) {
+          await navigator.clipboard.write([
+            new ClipboardItem({ "image/png": item }),
+          ]);
+        } else if (navigator.clipboard?.writeText)
+          await navigator.clipboard.writeText(item);
+        else if (!copyText(item)) throw Error();
+      } catch {
+        if (!expired) {
+          if (image) return manualImage();
+          button.disabled = false;
+          button.textContent = "重试";
+          state.textContent = image
+            ? "请长按图片，选择复制或保存"
+            : "浏览器未允许写入，请在 Safari 或 Chrome 中重试";
+        }
+        return;
+      }
+      const ack = receipt;
+      clear();
+      byId("title").textContent = "已复制到手机";
+      state.textContent = "可以直接粘贴了";
+      byId("icon").setAttribute("d", "M7 25L19 37L42 12");
+      try {
+        if (ack) await post(ack);
+      } catch {}
+
+      releasePreview();
+      try {
+        window.close();
+      } catch {}
+    };
+    prepare();
+  </script>
+</html>

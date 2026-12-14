@@ -13,12 +13,14 @@ if ($LASTEXITCODE) { throw 'npm ci failed' }
 if ($LASTEXITCODE) { throw 'esbuild failed' }
 $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 $flags = @('/nologo','/codepage:65001','/optimize+','/r:work\qr\lib\net40\QRCoder.dll',
-    '/resource:work\qr\lib\net40\QRCoder.dll,qr','/resource:mobile.html,phone',
+    '/resource:work\qr\lib\net40\QRCoder.dll,qr','/resource:mobile.html,phone','/resource:receive.html,receive',
     '/resource:work\box.min.js,box','/resource:licenses\Noble.txt,noble','/resource:licenses\QRCoder.txt,license')
-& $csc /target:winexe /out:dist\SnapPaste.exe @flags App.cs
+& $csc /target:winexe /out:dist\SnapPaste.exe @flags App.cs Tabs.cs
 if ($LASTEXITCODE) { throw 'App build failed' }
-& $csc /out:work\test.exe /main:Test @flags App.cs tests\Test.cs
+& $csc /out:work\test.exe /main:Test @flags App.cs Tabs.cs tests\Test.cs
 if ($LASTEXITCODE) { throw 'Test build failed' }
+& $csc /out:work\fixture.exe /main:Fixture @flags App.cs Tabs.cs tests\Fixture.cs
+if ($LASTEXITCODE) { throw "Fixture build failed" }
 Copy-Item LICENSE,EnableHotkey.cmd,README.md,README.en.md -Destination dist
 New-Item -ItemType Directory -Force dist/licenses | Out-Null
 Copy-Item licenses/*.txt dist/licenses

@@ -18,6 +18,7 @@ jobs:
       - run: .\build.ps1
         shell: pwsh
       - run: node tests/check.cjs
+      - run: node tests/receive.cjs
       - run: python -m pip install -r tests/requirements.txt
       - run: python tests/check.py
       - run: |

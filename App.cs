@@ -47,8 +47,87 @@ class Session
         return endpoint + "#" + Convert.ToBase64String(keys);
     }
     public bool remote;
+    public bool outbound { get; private set; }
+    public bool photo { get; private set; }
+    byte[] sealedItem, receipt;
+    int claimed;
+    byte[] Sign(byte[] data)
+    {
+        using (var h = new HMACSHA256(keys.Skip(32).ToArray())) return h.ComputeHash(data);
+    }
+    static bool Equal(byte[] a, byte[] b)
+    {
+        if (a == null || b == null || a.Length != b.Length)
+            return false;
+        int diff = 0;
+        for (int i = 0; i < a.Length; i++)
+            diff |= a[i] ^ b[i];
+        return diff == 0;
+    }
+    // Only the explicit desktop action creates a phone-bound snapshot.
+    public void Prepare(byte[] item)
+    {
+        if (item.Length < 2 || item.Length > 8388609)
+            throw new InvalidDataException();
+        photo = item[0] == 2;
+        using (var aes = Aes.Create())
+        {
+            aes.Key = keys.Take(32).ToArray();
+            aes.GenerateIV();
+            using (var encrypt = aes.CreateEncryptor())
+            {
+                var cipher = encrypt.TransformFinalBlock(item, 0, item.Length);
+                var body = aes.IV.Concat(cipher).ToArray();
+                var tag = Sign(body);
+                receipt = Sign(new byte[] { 3 }.Concat(tag).ToArray());
+                sealedItem = body.Concat(tag).ToArray();
+            }
+        }
+        outbound = true;
+    }
+    void SendItem(Stream stream, BufferedStream input, int length)
+    {
+        if (length != 32 || stopped || done)
+        {
+            Reply(stream, "400 Bad Request", new byte[0]);
+            return;
+        }
+        var token = new byte[32];
+        for (int i = 0; i < 32;)
+        {
+            int n = input.Read(token, i, 32 - i);
+            if (n <= 0)
+                return;
+            i += n;
+        }
+        if (stopped || done || DateTime.UtcNow >= until)
+            return;
+        if (Equal(token, Sign(new byte[] { 2 })) && Interlocked.CompareExchange(ref claimed, 1, 0) == 0)
+        {
+            var item = Interlocked.Exchange(ref sealedItem, null);
+            if (item != null)
+                Reply(stream, "200 OK", item, "application/octet-stream");
+        }
+        else if (claimed == 1 && Equal(token, receipt))
+        {
+            done = true;
+            Array.Clear(keys, 0, keys.Length);
+            Reply(stream, "200 OK", new byte[0]);
+        }
+        else
+            Reply(stream, "410 Gone", new byte[0]);
+    }
     public volatile bool done;
     public volatile bool stopped;
+    // The transport outlives individual QR sessions, never the window.
+    public volatile Session route;
+    public string publicBase;
+    public volatile bool reachable;
+    public byte[] CopyPending()
+    {
+        var packet = sealedItem;
+        return packet == null || stopped || done ? null : Open(packet);
+    }
     public TcpListener socket;
     public Process tunnel;
     IntPtr job;
@@ -128,6 +207,8 @@ class Session
     public void Stop()
     {
         stopped = true;
+        sealedItem = null;
+        receipt = null;
         Array.Clear(keys, 0, keys.Length);
         if (socket != null)
             socket.Stop();
@@ -148,11 +229,11 @@ class Session
         {
         }
     }
-    static void Reply(Stream s, string status, byte[] body)
+    static void Reply(Stream s, string status, byte[] body, string mime = "text/html; charset=utf-8")
     {
         var h = Encoding.ASCII.GetBytes(
             "HTTP/1.1 " + status +
-            ("\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: " +
+            ("\r\nContent-Type: " + mime + "\r\nCache-Control: no-store\r\nReferrer-Policy: " +
              "no-referrer\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; style-src " +
              "'unsafe-inline'; script-src 'unsafe-inline'; img-src blob:; connect-src 'self'; base-uri " +
              "'none'\r\nConnection: close\r\nContent-Length: ") +
@@ -196,6 +277,23 @@ class Session
         }
         string header = head.ToString();
         var req = header.Split(' ');
+        var target = route;
+        if (target != null)
+        {
+            if (stopped)
+                return;
+            if (req.Length >= 3 && req[0] == "GET" && req[1] == path)
+            {
+                Reply(s, "200 OK", Encoding.ASCII.GetBytes("ready" + path), "text/plain");
+                return;
+            }
+            target.Dispatch(s, buf, header, req);
+            return;
+        }
+        Dispatch(s, buf, header, req);
+    }
+    void Dispatch(Stream s, BufferedStream buf, string header, string[] req)
+    {
         if (stopped || done || DateTime.UtcNow >= until || req.Length < 3 || req[1] != path)
         {
             Reply(s, "404 Not Found", new byte[0]);
@@ -203,13 +301,24 @@ class Session
         }
         if (req[0] == "GET")
         {
-            var page = Encoding.UTF8.GetString(Start.Read("phone"))
-                           .Replace("/*BOX*/", remote ? "" : Encoding.UTF8.GetString(Start.Read("box")));
+            var page = Encoding.UTF8.GetString(Start.Read(outbound ? "receive" : "phone"))
+                           .Replace("/*BOX*/", remote && !outbound ? "" : Encoding.UTF8.GetString(Start.Read("box")));
+            if (outbound)
+                page =
+                    page.Replace("/*TTL*/ 0", Math.Max(0, (int)(until - DateTime.UtcNow).TotalMilliseconds).ToString());
             Reply(s, "200 OK", Encoding.UTF8.GetBytes(page));
             return;
         }
         int n;
         var len = Regex.Match(header, @"(?im)^Content-Length:\s*(\d+)\s*$");
+        if (outbound)
+        {
+            if (req[0] == "POST" && int.TryParse(len.Groups[1].Value, out n))
+                SendItem(s, buf, n);
+            else
+                Reply(s, "400 Bad Request", new byte[0]);
+            return;
+        }
         if (req[0] != "POST" || !int.TryParse(len.Groups[1].Value, out n) || n < 64 || n % 16 != 0 || n > 8000000 ||
             Interlocked.CompareExchange(ref busy, 1, 0) != 0)
         {
@@ -286,7 +395,21 @@ class Session
 
 class Snap : Form
 {
-    ComboBox list = new ComboBox();
+    Session bridge;
+    DateTime limitedUntil;
+    Button share = new SendButton();
+    Label name;
+    ModeTabs tabs = new ModeTabs();
+    System.Collections.Generic.List<IPAddress> addresses = new System.Collections.Generic.List<IPAddress>();
+    LinkLabel network = new LinkLabel { LinkBehavior = LinkBehavior.NeverUnderline, LinkColor = Color.Teal,
+                                        TextAlign = ContentAlignment.MiddleCenter };
+    int addressIndex;
+    bool NoNetwork
+    {
+        get {
+            return !tabs.Remote && addresses.Count == 0;
+        }
+    }
     Label info = new Label(), clock = new Label();
     PictureBox pic = new PictureBox();
     Session current;
@@ -297,35 +420,82 @@ class Snap : Form
     {
         AutoScaleMode = AutoScaleMode.None;
         Text = "SnapPaste";
-        ClientSize = new Size(380, 472);
+        ClientSize = new Size(396, 560);
         BackColor = Color.White;
         Font = new Font("Microsoft YaHei UI", 10);
         StartPosition = FormStartPosition.CenterScreen;
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
-        var name = new Label { Text = "扫码发送", Font = new Font(Font.FontFamily, 19, FontStyle.Bold),
-                               ForeColor = Color.FromArgb(10, 65, 68) };
-        name.SetBounds(22, 16, 176, 46);
+        name = new Label { Text = "扫码发送", Font = new Font(Font.FontFamily, 19, FontStyle.Bold),
+                           ForeColor = Color.FromArgb(10, 65, 68) };
+        name.SetBounds(23, 17, 205, 45);
         Controls.Add(name);
-        clock.SetBounds(213, 25, 142, 30);
+        clock.SetBounds(235, 25, 134, 30);
         clock.TextAlign = ContentAlignment.TopRight;
         clock.ForeColor = Color.Teal;
         Controls.Add(clock);
-        list.DropDownStyle = ComboBoxStyle.DropDownList;
-        list.SetBounds(26, 70, 328, 34);
-        Controls.Add(list);
-        pic.SetBounds(32, 104, 316, 316);
+        tabs.SetBounds(26, 72, 344, 46);
+        tabs.Font = new Font(Font.FontFamily, 10.5f, FontStyle.Bold);
+        Controls.Add(tabs);
+        network.SetBounds(25, 428, 346, 28);
+        network.Font = new Font(Font.FontFamily, 9f);
+        network.Click += (s, e) =>
+        {
+            if (addresses.Count > 1 && !tabs.Remote)
+            {
+                addressIndex = (addressIndex + 1) % addresses.Count;
+                Renew();
+            }
+        };
+        Controls.Add(network);
+        pic.SetBounds(44, 120, 308, 308);
         pic.SizeMode = PictureBoxSizeMode.CenterImage;
         Controls.Add(pic);
-        info.SetBounds(24, 414, 245, 52);
+        info.SetBounds(26, 452, 272, 42);
         info.TextAlign = ContentAlignment.MiddleLeft;
         info.ForeColor = Color.FromArgb(64, 86, 90);
         Controls.Add(info);
         var link = new LinkLabel { Text = "刷新", LinkBehavior = LinkBehavior.NeverUnderline,
                                    TextAlign = ContentAlignment.MiddleCenter, LinkColor = Color.Teal };
-        link.SetBounds(289, 418, 70, 44);
-        link.Click += (s, e) => ResetSession();
+        link.SetBounds(300, 452, 72, 42);
+        link.Click += (s, e) => Renew();
         Controls.Add(link);
+        share.SetBounds(26, 496, 344, 46);
+        share.FlatStyle = FlatStyle.Flat;
+        share.FlatAppearance.BorderSize = 0;
+        share.BackColor = Color.FromArgb(0, 110, 92);
+        share.ForeColor = Color.White;
+        share.Click += (s, e) =>
+        {
+            if (current == null || current.done || NoNetwork)
+                return;
+            if (current.outbound)
+            {
+                ResetSession();
+                return;
+            }
+            try
+            {
+                var item = Snapshot();
+                try
+                {
+                    ResetSession(item);
+                }
+                finally
+                {
+                    Array.Clear(item, 0, item.Length);
+                }
+            }
+            catch (InvalidDataException ex)
+            {
+                info.Text = ex.Message;
+            }
+            catch
+            {
+                info.Text = "剪贴板读取失败，请重试";
+            }
+        };
+        Controls.Add(share);
         using (var g = CreateGraphics())
         {
             float dpi = g.DpiX / 96f;
@@ -337,21 +507,12 @@ class Snap : Form
                      .OrderByDescending(a => a.GetIPProperties().GatewayAddresses.Count))
             foreach (var a in nic.GetIPProperties().UnicastAddresses)
                 if (a.Address.AddressFamily == AddressFamily.InterNetwork)
-                    list.Items.Add("局域网加密    " + a.Address);
-        list.Items.Add("跨网传输    Cloudflare");
-        list.SelectedIndexChanged += (s, e) => ResetSession();
-        Shown += (s, e) =>
-        {
-            if (list.Items.Count > 1)
-                list.SelectedIndex = 0;
-            else
-            {
-                ResetSession();
-                info.Text = "无局域网，可选择跨网传输";
-            }
-        };
+                    addresses.Add(a.Address);
+        tabs.Changed += () => Renew(true);
+        Shown += (s, e) => ResetSession();
         FormClosed += (s, e) =>
         {
+            CloseBridge();
             if (current != null)
                 current.Stop();
         };
@@ -368,9 +529,10 @@ class Snap : Form
                     finish = DateTime.UtcNow.AddMilliseconds(1100);
                     ShowCode(null);
                     info.Text = "";
-                    name.Text = "已复制";
-                    clock.Text = "Ctrl + V";
-                    list.Enabled = link.Enabled = false;
+                    name.Text = t.outbound ? "已送达" : "已复制";
+                    clock.Text = t.outbound ? "手机已接收" : "Ctrl + V";
+                    share.Enabled = false;
+                    tabs.Enabled = network.Enabled = link.Enabled = false;
                 }
                 if (DateTime.UtcNow >= finish)
                     Close();
@@ -390,12 +552,82 @@ class Snap : Form
         if (old != null)
             old.Dispose();
     }
-    void ResetSession()
+    static byte[] Snapshot()
+    {
+        using (var buffer = new MemoryStream())
+        {
+            if (Clipboard.ContainsText())
+            {
+                var bytes = Encoding.UTF8.GetBytes(Clipboard.GetText());
+                if (bytes.Length == 0 || bytes.Length > 1048576)
+                    throw new InvalidDataException("请复制 1 MiB 以内的文字");
+                buffer.WriteByte(1);
+                buffer.Write(bytes, 0, bytes.Length);
+            }
+            else if (Clipboard.ContainsImage())
+            {
+                using (var img = Clipboard.GetImage())
+                {
+                    if (img == null || (long)img.Width * img.Height > 16000000)
+                        throw new InvalidDataException("图片过大，请先裁剪");
+                    buffer.WriteByte(2);
+                    using (var png = new MemoryStream())
+                    {
+                        img.Save(png, System.Drawing.Imaging.ImageFormat.Png);
+                        if (png.Length > 8388608)
+                            throw new InvalidDataException("图片超过 8 MiB，请先裁剪");
+                        png.WriteTo(buffer);
+                    }
+                }
+            }
+            else
+                throw new InvalidDataException("请先复制一段文字或图片");
+            return buffer.ToArray();
+        }
+    }
+    void Renew(bool modeChanged = false)
+    {
+        if (current == null || current.done)
+            return;
+        if (!modeChanged && current.remote && limitedUntil > DateTime.UtcNow)
+        {
+            info.Text = "跨网限流 (429)，请稍后重开";
+            return;
+        }
+        byte[] saved = null;
+        try
+        {
+            if (current.outbound)
+                saved = current.CopyPending();
+            if (current.outbound && saved == null && !modeChanged)
+            {
+                info.Text = "已领取，请返回后重新发送";
+                return;
+            }
+            ResetSession(saved);
+        }
+        catch
+        {
+            info.Text = "请返回后重新发送";
+        }
+        finally
+        {
+            if (saved != null)
+                Array.Clear(saved, 0, saved.Length);
+        }
+    }
+    void ResetSession(byte[] item = null)
     {
         if (current != null)
             current.Stop();
+        if (!tabs.Remote)
+            CloseBridge();
         ShowCode(null);
         var t = current = new Session();
+        if (item != null)
+            t.Prepare(item);
+        name.Text = t.outbound ? "扫码接收" : "扫码发送";
+        share.Text = t.outbound ? "返回拍照与粘贴" : "发送电脑剪贴板到手机";
         t.deliver = (b, text) => (bool)Invoke(new Func<bool>(
             () =>
             {
@@ -428,86 +660,185 @@ class Snap : Form
             }));
         try
         {
-            if (list.SelectedIndex < 0)
-                return;
-            if (list.SelectedIndex < list.Items.Count - 1)
+            network.Visible = !tabs.Remote && addresses.Count > 1;
+            if (network.Visible)
+                network.Text = addresses[addressIndex].ToString() + "   ·   切换网卡";
+            if (NoNetwork)
             {
-                t.Listen(IPAddress.Parse(list.Text.Split(' ').Last()));
-                ShowCode(t.Link(t.url));
-                info.Text = "内容加密 · 仅限可信局域网";
+                info.Text = "未连接局域网";
                 return;
             }
-            string exe = Path.Combine(Application.StartupPath, "cloudflared.exe");
+            if (!tabs.Remote)
+            {
+                t.Listen(addresses[addressIndex]);
+                ShowCode(t.Link(t.url));
+                info.Text = t.outbound ? (t.photo ? "图片 · 手机扫码查看" : "文字 · 仅限可信局域网")
+                                       : "内容加密 · 仅限可信局域网";
+                return;
+            }
+            t.remote = true;
+            if (limitedUntil > DateTime.UtcNow)
+            {
+                info.Text = "跨网限流 (429)，请稍后重开";
+                return;
+            }
+            info.Text = "正在连接跨网服务…";
+            if (bridge != null && !bridge.stopped)
+            {
+                bridge.route = t;
+                if (bridge.reachable)
+                    DisplayRemote();
+                return;
+            }
+            var exe = Path.Combine(Application.StartupPath, "cloudflared.exe");
             if (!File.Exists(exe))
             {
-                info.Text = "请把 cloudflared.exe 放在随手拍程序旁边。";
+                info.Text = "缺少 cloudflared.exe";
                 return;
             }
             using (var h = SHA256.Create()) using (
                 var f = File.OpenRead(exe)) if (BitConverter.ToString(h.ComputeHash(f)).Replace("-", "") != hash)
             {
-                info.Text = "跨网组件校验失败，请使用随附版本。";
+                info.Text = "跨网组件版本不匹配";
                 return;
             }
-            t.remote = true;
-            t.Listen(IPAddress.Loopback);
-            info.Text = "正在连接…";
-            var p = t.tunnel = new Process();
+            var b = bridge = new Session { route = t };
+            b.Listen(IPAddress.Loopback);
+            var p = b.tunnel = new Process();
             p.StartInfo = new ProcessStartInfo(
                 exe, "tunnel --no-autoupdate --protocol http2 --url http://" +
-                         t.socket.LocalEndpoint) { UseShellExecute = false, CreateNoWindow = true,
+                         b.socket.LocalEndpoint) { UseShellExecute = false, CreateNoWindow = true,
                                                    RedirectStandardError = true, RedirectStandardOutput = true };
-            bool shown = false;
+            int limited = 0;
             DataReceivedEventHandler log = (sender, e) =>
             {
-                if (e.Data == null || t.stopped)
+                if (b.stopped || e.Data == null)
                     return;
+                if (Regex.IsMatch(e.Data, @"\b429\b|too many requests", RegexOptions.IgnoreCase))
+                {
+                    Interlocked.Exchange(ref limited, 1);
+                    return;
+                }
                 var m = Regex.Match(e.Data, @"https://[a-z0-9-]+\.trycloudflare\.com\b");
-                if (m.Success)
-                    try
-                    {
-                        BeginInvoke(new Action(() =>
-                                               {
-                                                   if (current == t && !shown && !t.stopped)
-                                                   {
-                                                       shown = true;
-                                                       ShowCode(t.Link(m.Value + t.path));
-                                                       info.Text = "跨网加密传输";
-                                                   }
-                                               }));
-                    }
-                    catch
-                    {
-                    }
+                if (m.Success && Interlocked.CompareExchange(ref b.publicBase, m.Value, null) == null)
+                {
+                    Post(b, () => info.Text = "正在验证公网连接…");
+                    ThreadPool.QueueUserWorkItem(
+                        _ => CheckBridge(b));
+                }
             };
             p.ErrorDataReceived += log;
             p.OutputDataReceived += log;
-            p.EnableRaisingEvents = true;
-            p.Exited += (s, e) =>
-            {
-                try
-                {
-                    BeginInvoke(new Action(() =>
-                                           {
-                                               if (current == t && !t.stopped && !t.done)
-                                               {
-                                                   ShowCode(null);
-                                                   info.Text = "跨网连接已断开，请刷新或改用局域网。";
-                                               }
-                                           }));
-                }
-                catch
-                {
-                }
-            };
-            t.Launch();
+            b.Launch();
             p.BeginErrorReadLine();
             p.BeginOutputReadLine();
+            ThreadPool.QueueUserWorkItem(
+                _ =>
+                {
+                    try
+                    {
+                        p.WaitForExit();
+                    }
+                    catch
+                    {
+                        return;
+                    }
+                    Post(b, () =>
+                            {
+                                bool throttled = Interlocked.CompareExchange(ref limited, 0, 0) != 0;
+                                if (throttled)
+                                    limitedUntil = DateTime.UtcNow.AddMinutes(1);
+                                CloseBridge();
+                                ShowCode(null);
+                                info.Text = throttled ? "跨网限流 (429)，请稍后重开" : "连接已断开，请刷新重试";
+                            });
+                });
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            t.Stop();
-            info.Text = "无法启动连接，请刷新或切换网络。\n" + ex.Message;
+            CloseBridge();
+            info.Text = "无法启动，请检查网络或组件";
+        }
+    }
+    void CloseBridge()
+    {
+        var b = bridge;
+        bridge = null;
+        if (b != null)
+            b.Stop();
+    }
+    void Post(Session b, Action action)
+    {
+        if (b.stopped)
+            return;
+        try
+        {
+            BeginInvoke(new Action(() =>
+                                   {
+                                       if (bridge == b && !b.stopped && !current.done)
+                                           action();
+                                   }));
+        }
+        catch (InvalidOperationException)
+        {
+        }
+    }
+    void DisplayRemote()
+    {
+        var t = current;
+        if (t == null || !t.remote || t.stopped || t.done || DateTime.UtcNow >= t.until)
+            return;
+        ShowCode(t.Link(bridge.publicBase + t.path));
+        info.Text = t.outbound ? (t.photo ? "图片 · 手机扫码查看" : "文字 · 手机点接收") : "跨网加密传输";
+    }
+    // This check uses a separate random path. No session key or clipboard data leaves the PC.
+    public static bool Probe(string origin, string path)
+    {
+        try
+        {
+            var request = (HttpWebRequest)WebRequest.Create(origin + path);
+            request.AllowAutoRedirect = false;
+            request.Timeout = 3500;
+            request.ReadWriteTimeout = 3000;
+            request.KeepAlive = false;
+            using (var response = (HttpWebResponse)request.GetResponse()) using (
+                var reader = new StreamReader(response.GetResponseStream()))
+            {
+                var expected = "ready" + path;
+                var data = new char[expected.Length + 1];
+                return response.StatusCode == HttpStatusCode.OK &&
+                       reader.ReadBlock(data, 0, data.Length) == expected.Length &&
+                       new string(data, 0, expected.Length) == expected;
+            }
+        }
+        catch (WebException e)
+        {
+            if (e.Response != null)
+                e.Response.Close();
+            return false;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+    void CheckBridge(Session b)
+    {
+        ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072;
+        for (int i = 0; !b.stopped; i++)
+        {
+            if (Probe(b.publicBase, b.path))
+            {
+                Post(b, () =>
+                        {
+                            b.reachable = true;
+                            DisplayRemote();
+                        });
+                return;
+            }
+            if (i == 3)
+                Post(b, () => info.Text = "公网尚未连通，正在重试…");
+            Thread.Sleep(Math.Min(3000, 600 + i * 300));
         }
     }
 }
